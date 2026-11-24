@@ -377,6 +377,118 @@ try {
         $demoCnt === 10 && $demoAfterReset === 0 && str_contains($auditPage['body'], 'demo_data_populated'),
         'Admin Demo Data populate creates 10 sample students, logs audit trail, and clean resets to 0'
     );
+
+    // 4. Security Architecture: Security Headers, JWT Auth, and Rate Limiting
+    $hdrCh = curl_init($baseUrl . '/');
+    curl_setopt_array($hdrCh, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HEADER => true,
+        CURLOPT_NOBODY => false,
+        CURLOPT_TIMEOUT => 10,
+    ]);
+    $rawResp = (string) curl_exec($hdrCh);
+    $hdrSize = (int) curl_getinfo($hdrCh, CURLINFO_HEADER_SIZE);
+    curl_close($hdrCh);
+    $respHeaders = substr($rawResp, 0, $hdrSize);
+    ui_check(
+        stripos($respHeaders, 'X-Frame-Options: SAMEORIGIN') !== false
+        && stripos($respHeaders, 'X-Content-Type-Options: nosniff') !== false
+        && stripos($respHeaders, 'Content-Security-Policy:') !== false
+        && stripos($respHeaders, 'Referrer-Policy:') !== false,
+        'HTTP responses include CSP, X-Frame-Options, nosniff, and Referrer-Policy security headers'
+    );
+
+    // Login sets HttpOnly AIWISE_JWT cookie
+    $stuCookieData = (string) @file_get_contents($clients['student']['cookie']);
+    ui_check(
+        str_contains($stuCookieData, \App\Services\JwtService::COOKIE_NAME),
+        'Successful login issues HttpOnly AIWISE_JWT authentication cookie'
+    );
+
+    // Stateless Authorization: Bearer <jwt> request works without session cookie
+    $jwtService = new \App\Services\JwtService();
+    $stuRow = $pdo->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
+    $stuRow->execute([$tempUserIds['student']]);
+    $stuRec = $stuRow->fetch();
+    $bearerToken = $jwtService->issueToken($stuRec);
+
+    $bearerCh = curl_init($baseUrl . '/student/dashboard');
+    curl_setopt_array($bearerCh, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $bearerToken],
+        CURLOPT_TIMEOUT => 10,
+    ]);
+    $bearerBody = (string) curl_exec($bearerCh);
+    $bearerCode = (int) curl_getinfo($bearerCh, CURLINFO_HTTP_CODE);
+    curl_close($bearerCh);
+    ui_check(
+        $bearerCode === 200 && str_contains($bearerBody, 'UI Test Student'),
+        'Stateless Authorization Bearer JWT grants authenticated access to protected route'
+    );
+
+    // Tampered JWT cookie fails authentication (redirects to /login)
+    $tampCh = curl_init($baseUrl . '/student/dashboard');
+    curl_setopt_array($tampCh, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_HTTPHEADER => ['Cookie: ' . \App\Services\JwtService::COOKIE_NAME . '=invalid.tampered.jwt'],
+        CURLOPT_TIMEOUT => 10,
+    ]);
+    curl_exec($tampCh);
+    $tampCode = (int) curl_getinfo($tampCh, CURLINFO_HTTP_CODE);
+    curl_close($tampCh);
+    ui_check(
+        $tampCode === 302,
+        'Tampered AIWISE_JWT cookie is rejected and redirects to login'
+    );
+
+    // Password reset/change invalidates previously issued JWT tokens via pwh fingerprint
+    $changedRec = $stuRec;
+    $changedRec['password_hash'] = password_hash('DifferentPass99!', PASSWORD_DEFAULT);
+    $staleToken = $jwtService->issueToken($changedRec);
+    $staleCh = curl_init($baseUrl . '/student/dashboard');
+    curl_setopt_array($staleCh, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $staleToken],
+        CURLOPT_TIMEOUT => 10,
+    ]);
+    curl_exec($staleCh);
+    $staleCode = (int) curl_getinfo($staleCh, CURLINFO_HTTP_CODE);
+    curl_close($staleCh);
+    ui_check(
+        $staleCode === 302,
+        'JWT signed against stale password hash is automatically rejected'
+    );
+
+    // HTTP login rate limiting blocks 6th attempt after 5 failed attempts
+    $rlClient = ['cookie' => tempnam(sys_get_temp_dir(), 'uirl_')];
+    $rlUser = 'rl_test_' . bin2hex(random_bytes(2));
+    $rlLg = ui_http($rlClient, $baseUrl . '/login');
+    $rlCsrf = ui_csrf($rlLg['body']);
+    $lockedMsg = false;
+    for ($attempt = 1; $attempt <= 6; $attempt++) {
+        $rlResp = ui_http($rlClient, $baseUrl . '/login', 'POST', [
+            '_csrf_token' => $rlCsrf,
+            'username' => $rlUser,
+            'password' => 'WrongPass123',
+        ]);
+        if (str_contains($rlResp['body'], 'Too many failed login attempts')) {
+            $lockedMsg = true;
+            break;
+        }
+    }
+    @unlink($rlClient['cookie']);
+    ui_check($lockedMsg, 'Login endpoint enforces rate limit lockout after repeated failures');
+    $pdo->prepare("DELETE FROM rate_limits WHERE bucket_type = 'login_attempt'")->execute();
+    $pdo->prepare("DELETE FROM audit_logs WHERE target_summary LIKE ?")->execute(["%{$rlUser}%"]);
+
+    // Admin Settings page displays Security Architecture & Defense-in-Depth Status
+    $admSettings = ui_http($clients['admin'], $baseUrl . '/admin/settings');
+    ui_check(
+        $admSettings['code'] === 200 && str_contains($admSettings['body'], 'Security Architecture') && str_contains($admSettings['body'], 'HS256 Active'),
+        'Admin Settings displays Security Architecture, JWT, Rate Limiting, and Header status'
+    );
 } finally {
     foreach (['student', 'teacher', 'admin'] as $roleKey) {
         if (!empty($tempUserIds[$roleKey])) {
@@ -384,6 +496,7 @@ try {
             $pdo->prepare('DELETE FROM users WHERE id = ?')->execute([$tempUserIds[$roleKey]]);
         }
     }
+    $pdo->exec("DELETE FROM audit_logs WHERE action_type IN ('jwt_invalid', 'jwt_mismatch', 'session_hijack_blocked', 'rate_limit_exceeded', 'login_failed') AND (target_summary LIKE '%UI Test%' OR target_summary LIKE '%Rejected invalid or expired JWT%')");
     $pdo->exec("DELETE FROM audit_logs WHERE action_type IN ('demo_data_populated', 'demo_data_reset', 'bulk_csv_import') AND (target_summary LIKE '%10 sample CMDI%' OR target_summary LIKE '%sample defense%' OR target_summary LIKE '%Bulk CSV imported 1 student%')");
     foreach ($clients as $c) {
         @unlink($c['cookie']);

@@ -210,6 +210,7 @@ CREATE TABLE IF NOT EXISTS `activity_submissions` (
   UNIQUE KEY `uq_submission_version` (`activity_id`, `student_id`, `version_number`),
   KEY `idx_submissions_status` (`status`),
   KEY `idx_submissions_student` (`student_id`),
+  KEY `idx_sub_student_activity_ver` (`student_id`, `activity_id`, `version_number`),
   CONSTRAINT `fk_submissions_activity` FOREIGN KEY (`activity_id`) REFERENCES `activities` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_submissions_student` FOREIGN KEY (`student_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -292,6 +293,7 @@ CREATE TABLE IF NOT EXISTS `assessment_attempts` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_assessment_attempt_num` (`assessment_id`, `student_id`, `attempt_number`),
   KEY `idx_assessment_attempts_student` (`student_id`, `assessment_id`, `passed`),
+  KEY `idx_attempts_student_status` (`student_id`, `status`, `assessment_id`),
   CONSTRAINT `fk_assessment_attempts_assessment` FOREIGN KEY (`assessment_id`) REFERENCES `assessments` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_assessment_attempts_student` FOREIGN KEY (`student_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -417,6 +419,19 @@ CREATE TABLE IF NOT EXISTS `audit_logs` (
   PRIMARY KEY (`id`),
   KEY `idx_audit_action_created` (`action_type`, `created_at`),
   CONSTRAINT `fk_audit_actor` FOREIGN KEY (`actor_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `rate_limits` (
+  `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `rate_key` VARCHAR(160) NOT NULL,
+  `bucket_type` VARCHAR(50) NOT NULL,
+  `hits` INT UNSIGNED NOT NULL DEFAULT 1,
+  `window_start` INT UNSIGNED NOT NULL,
+  `blocked_until` INT UNSIGNED NOT NULL DEFAULT 0,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_rate_key` (`rate_key`),
+  KEY `idx_rate_window` (`window_start`, `blocked_until`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 SET FOREIGN_KEY_CHECKS = 1;

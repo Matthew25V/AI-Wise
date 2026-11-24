@@ -140,9 +140,11 @@ class ReportService
         $rows = [];
         $sumProgress = 0.0;
         $totalModulesCompleted = 0;
+        $lastState = null;
 
         foreach ($students as $stu) {
             $state = $this->progress->getStudentCurriculumState((int) $stu['id']);
+            $lastState = $state;
             $sumProgress += $state['overall_percent'];
             $totalModulesCompleted += $state['completed_modules'];
 
@@ -183,8 +185,8 @@ class ReportService
             [0.20, 0.14, 0.09, 0.11, 0.11, 0.09, 0.17, 0.09]
         );
 
-        if (count($students) === 1) {
-            $singleState = $this->progress->getStudentCurriculumState((int) $students[0]['id']);
+        if (count($students) === 1 && $lastState !== null) {
+            $singleState = $lastState;
             $modRows = [];
             foreach ($singleState['modules'] as $m) {
                 $modRows[] = [

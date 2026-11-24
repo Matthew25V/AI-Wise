@@ -30,7 +30,7 @@ class AdminController
         $activeSections = (int) $pdo->query('SELECT COUNT(*) FROM sections WHERE is_active = 1')->fetchColumn();
 
         $gradeEnrollStmt = $pdo->query(
-            "SELECT gl.name, COUNT(se.id) AS cnt
+            "SELECT gl.name, COUNT(u.id) AS cnt
              FROM grade_levels gl
              LEFT JOIN sections s ON s.grade_level_id = gl.id
              LEFT JOIN student_enrollments se ON se.section_id = s.id AND se.status = 'active'
@@ -294,18 +294,23 @@ class AdminController
             $upd->execute([$fullName, $email !== '' ? $email : null, $role, $status, $uid]);
 
             if ($role === 'student') {
+                $pdo->prepare('DELETE FROM teacher_assignments WHERE teacher_id = ?')->execute([$uid]);
                 $newSectionId = isset($_POST['section_id']) && $_POST['section_id'] !== '' ? (int) $_POST['section_id'] : null;
                 $pdo->prepare("UPDATE student_enrollments SET status = 'transferred' WHERE student_id = ? AND status = 'active'")->execute([$uid]);
                 if ($newSectionId !== null && $newSectionId > 0) {
                     $pdo->prepare("INSERT INTO student_enrollments (student_id, section_id, status) VALUES (?, ?, 'active')")->execute([$uid, $newSectionId]);
                 }
             } elseif ($role === 'teacher') {
+                $pdo->prepare("UPDATE student_enrollments SET status = 'transferred' WHERE student_id = ? AND status = 'active'")->execute([$uid]);
                 $tSecIds = array_values(array_unique(array_filter(array_map('intval', $_POST['teacher_section_ids'] ?? []))));
                 $pdo->prepare('DELETE FROM teacher_assignments WHERE teacher_id = ?')->execute([$uid]);
                 $ins = $pdo->prepare('INSERT IGNORE INTO teacher_assignments (teacher_id, section_id) VALUES (?, ?)');
                 foreach ($tSecIds as $sid) {
                     $ins->execute([$uid, $sid]);
                 }
+            } else {
+                $pdo->prepare("UPDATE student_enrollments SET status = 'transferred' WHERE student_id = ? AND status = 'active'")->execute([$uid]);
+                $pdo->prepare('DELETE FROM teacher_assignments WHERE teacher_id = ?')->execute([$uid]);
             }
 
             $pdo->commit();
@@ -640,6 +645,7 @@ class AdminController
         }
 
         flash('success', 'Module details updated.');
+        ProgressService::clearCache();
         redirect('admin/content/modules/' . $mid);
     }
 
@@ -703,6 +709,7 @@ class AdminController
         ]);
 
         flash('success', 'Lesson content updated successfully.');
+        ProgressService::clearCache();
         redirect('admin/content/lessons/' . $lid);
     }
 
@@ -745,6 +752,7 @@ class AdminController
         db()->prepare('UPDATE activities SET title = ?, instructions = ?, reflection_prompt = ?, rubric_notes = ? WHERE id = ?')
             ->execute([$title, $instructions, $reflection, $rubric, $aid]);
         flash('success', 'Practical activity updated.');
+        ProgressService::clearCache();
         redirect('admin/content/activities/' . $aid);
     }
 
@@ -794,6 +802,7 @@ class AdminController
         db()->prepare('UPDATE assessments SET title = ?, instructions = ?, question_count = ?, passing_score = ? WHERE id = ?')
             ->execute([$title, $instructions, $questionCount, $passingScore, $aid]);
         flash('success', 'Assessment configuration updated.');
+        ProgressService::clearCache();
         redirect('admin/content/assessments/' . $aid);
     }
 
@@ -857,6 +866,7 @@ class AdminController
         ]);
 
         flash('success', 'Question added to module assessment bank.');
+        ProgressService::clearCache();
         redirect('admin/content/assessments/' . $aid);
     }
 
@@ -874,6 +884,7 @@ class AdminController
         $next = (int) $q['is_active'] === 1 ? 0 : 1;
         db()->prepare('UPDATE assessment_questions SET is_active = ? WHERE id = ?')->execute([$next, $id]);
         flash('info', 'Question status updated.');
+        ProgressService::clearCache();
         redirect('admin/content/assessments/' . $q['assessment_id']);
     }
 
@@ -898,6 +909,7 @@ class AdminController
             flash('success', 'Question removed from bank.');
         }
 
+        ProgressService::clearCache();
         redirect('admin/content/assessments/' . $q['assessment_id']);
     }
 
@@ -963,19 +975,27 @@ class AdminController
     public function settings(): void
     {
         AuthMiddleware::requireRole(['admin']);
-        $rows = db()->query('SELECT * FROM platform_settings ORDER BY setting_key ASC')->fetchAll();
+        $pdo = db();
+        $rows = $pdo->query('SELECT * FROM platform_settings ORDER BY setting_key ASC')->fetchAll();
         $settings = [];
         foreach ($rows as $r) {
             $settings[$r['setting_key']] = $r;
         }
 
         $aiProvider = AIProviderFactory::make();
+        $securityStats = [
+            'failed_logins' => (int) $pdo->query("SELECT COUNT(*) FROM audit_logs WHERE action_type = 'login_failed'")->fetchColumn(),
+            'rate_limits' => (int) $pdo->query("SELECT COUNT(*) FROM audit_logs WHERE action_type = 'rate_limit_exceeded'")->fetchColumn(),
+            'token_blocks' => (int) $pdo->query("SELECT COUNT(*) FROM audit_logs WHERE action_type IN ('jwt_invalid', 'jwt_mismatch', 'session_hijack_blocked')")->fetchColumn(),
+            'active_rate_buckets' => (int) $pdo->query('SELECT COUNT(*) FROM rate_limits')->fetchColumn(),
+        ];
 
         view('admin/settings', [
             'pageTitle' => 'Platform Settings',
             'settings' => $settings,
             'aiProviderName' => $aiProvider->getProviderName(),
             'aiConfigured' => $aiProvider->isConfigured(),
+            'securityStats' => $securityStats,
         ], 'dashboard');
     }
 
@@ -1006,8 +1026,11 @@ class AdminController
         if (!empty($_FILES['csv_file']['tmp_name']) && is_uploaded_file($_FILES['csv_file']['tmp_name'])) {
             $rawText = (string) file_get_contents($_FILES['csv_file']['tmp_name']);
         } else {
-            $rawText = trim((string) ($_POST['csv_text'] ?? ''));
+            $rawText = (string) ($_POST['csv_text'] ?? '');
         }
+
+        // Strip UTF-8 Byte Order Mark (BOM) if present from Excel CSV export
+        $rawText = preg_replace('/^\xEF\xBB\xBF/', '', trim($rawText)) ?? '';
 
         if ($rawText === '') {
             flash('danger', 'Please upload a CSV file or paste at least one student CSV line (full_name,username,section_name).');

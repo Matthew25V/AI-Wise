@@ -62,3 +62,47 @@
         </p>
     </div>
 </div>
+
+<div class="card mt-2">
+    <div class="card-header">
+        <h3 class="card-title">
+            <?= aiwise_icon('shield-check', 'icon-svg icon-sm') ?>
+            <span>Security Architecture &amp; Defense-in-Depth Status</span>
+        </h3>
+        <a href="<?= e(url('admin/audit-logs')) ?>" class="btn btn-secondary btn-sm">Open Security Audit Log</a>
+    </div>
+
+    <div class="kpi-grid mb-2">
+        <div class="kpi-card">
+            <div class="kpi-header">
+                <span class="kpi-label">JWT Authentication</span>
+                <?= status_badge_html('active', 'HS256 Active') ?>
+            </div>
+            <div class="kpi-sub">RFC 7519 HS256 <code>AIWISE_JWT</code> HttpOnly cookie + <code>Authorization: Bearer</code> + password-hash revocation binding.</div>
+        </div>
+
+        <div class="kpi-card">
+            <div class="kpi-header">
+                <span class="kpi-label">Adaptive Rate Limiting</span>
+                <?= status_badge_html('active', 'Enforced') ?>
+            </div>
+            <div class="kpi-sub">5 failed logins / 15 min lockout + 120 POST requests / min flood defense (<code><?= (int) ($securityStats['rate_limits'] ?? 0) ?></code> triggers logged).</div>
+        </div>
+
+        <div class="kpi-card">
+            <div class="kpi-header">
+                <span class="kpi-label">Security Headers &amp; CSP</span>
+                <?= status_badge_html('active', 'Enforced') ?>
+            </div>
+            <div class="kpi-sub"><code>Content-Security-Policy</code>, <code>X-Frame-Options: SAMEORIGIN</code>, <code>nosniff</code>, <code>Permissions-Policy</code>, <code>COOP</code>.</div>
+        </div>
+
+        <div class="kpi-card">
+            <div class="kpi-header">
+                <span class="kpi-label">Session &amp; CSRF Integrity</span>
+                <?= status_badge_html('active', 'Enforced') ?>
+            </div>
+            <div class="kpi-sub">User-Agent hijack fingerprinting, 256-bit CSRF tokens, &amp; <code>Origin</code> host checks (<code><?= (int) ($securityStats['token_blocks'] ?? 0) ?></code> blocked, <code><?= (int) ($securityStats['failed_logins'] ?? 0) ?></code> bad logins).</div>
+        </div>
+    </div>
+</div>

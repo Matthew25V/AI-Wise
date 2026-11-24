@@ -46,6 +46,19 @@ class Router
         }
 
         if ($method === 'POST') {
+            $limiter = new \App\Services\RateLimiterService();
+            $ip = \App\Services\RateLimiterService::clientIp();
+            $rl = $limiter->hit('http_post', $ip, 120, 60, 30);
+            if (!$rl['allowed']) {
+                if (PHP_SAPI !== 'cli' && !headers_sent()) {
+                    header('Retry-After: ' . $rl['retry_after']);
+                }
+                \App\Services\AuditService::log(current_user()['id'] ?? null, 'rate_limit_exceeded', "HTTP POST flood limit exceeded from {$ip}", [
+                    'retry_after' => $rl['retry_after'],
+                    'hits' => $rl['hits'],
+                ]);
+                abort_error(429, 'Too many requests submitted in a short period. Please wait ' . $rl['retry_after'] . ' seconds and try again.');
+            }
             verify_csrf();
         }
 

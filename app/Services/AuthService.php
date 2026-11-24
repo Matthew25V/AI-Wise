@@ -30,11 +30,41 @@ class AuthService
             return ['ok' => false, 'error' => 'Please enter both username and password.', 'user' => null];
         }
 
+        $limiter = new RateLimiterService();
+        $rateMax = (int) app_config('app', 'rate_limit_login_max', 5);
+        $rateKey = strtolower($username) . '|' . RateLimiterService::clientIp();
+        $chk = $limiter->check('login_attempt', $rateKey, $rateMax, 900);
+        if (!$chk['allowed']) {
+            AuditService::log(null, 'rate_limit_exceeded', "Login rate limit locked for @{$username}", [
+                'ip' => RateLimiterService::clientIp(),
+                'retry_after' => $chk['retry_after'],
+            ]);
+            return [
+                'ok' => false,
+                'error' => 'Too many failed login attempts. Login is temporarily locked for ' . $chk['retry_after'] . ' seconds.',
+                'user' => null,
+                'rate_limited' => true,
+            ];
+        }
+
         $stmt = db()->prepare('SELECT * FROM users WHERE username = ? LIMIT 1');
         $stmt->execute([$username]);
         $user = $stmt->fetch();
 
         if (!$user || !password_verify($password, $user['password_hash'])) {
+            $hit = $limiter->hit('login_attempt', $rateKey, $rateMax, 900, 300);
+            AuditService::log(null, 'login_failed', "Failed login attempt for @{$username}", [
+                'ip' => RateLimiterService::clientIp(),
+                'attempts' => $hit['hits'],
+            ]);
+            if (!$hit['allowed']) {
+                return [
+                    'ok' => false,
+                    'error' => 'Too many failed login attempts. Login is temporarily locked for ' . $hit['retry_after'] . ' seconds.',
+                    'user' => null,
+                    'rate_limited' => true,
+                ];
+            }
             return ['ok' => false, 'error' => 'Invalid username or password.', 'user' => null];
         }
 
@@ -42,10 +72,13 @@ class AuthService
             return ['ok' => false, 'error' => 'Your account is currently deactivated. Contact your administrator.', 'user' => null];
         }
 
+        $limiter->clear('login_attempt', $rateKey);
+
         if (password_needs_rehash($user['password_hash'], PASSWORD_DEFAULT)) {
             $newHash = password_hash($password, PASSWORD_DEFAULT);
             $upd = db()->prepare('UPDATE users SET password_hash = ? WHERE id = ?');
             $upd->execute([$newHash, $user['id']]);
+            $user['password_hash'] = $newHash;
         }
 
         $updLogin = db()->prepare('UPDATE users SET last_login_at = NOW() WHERE id = ?');
@@ -57,22 +90,19 @@ class AuthService
         $_SESSION['user_id'] = (int) $user['id'];
         $_SESSION['user_role'] = $user['role'];
         $_SESSION['last_activity'] = time();
+        $_SESSION['ua_fingerprint'] = hash('sha256', (string) ($_SERVER['HTTP_USER_AGENT'] ?? 'unknown-agent'));
+
+        $jwtService = new JwtService();
+        $token = $jwtService->issueToken($user);
+        $_SESSION['jwt_token'] = $token;
+        $jwtService->setAuthCookie($token);
 
         return ['ok' => true, 'error' => null, 'user' => $user];
     }
 
     public function logout(): void
     {
-        $_SESSION = [];
-        if (ini_get('session.use_cookies')) {
-            $params = session_get_cookie_params();
-            setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
-        }
-        if (session_status() === PHP_SESSION_ACTIVE) {
-            session_destroy();
-            session_start();
-            session_regenerate_id(true);
-        }
+        destroy_authenticated_session();
     }
 
     /**
@@ -82,6 +112,16 @@ class AuthService
      */
     public function changePassword(int $userId, string $currentPassword, string $newPassword, string $confirmPassword): array
     {
+        $limiter = new RateLimiterService();
+        $pwRateKey = 'uid:' . $userId . '|' . RateLimiterService::clientIp();
+        $chk = $limiter->check('password_change', $pwRateKey, 5, 600);
+        if (!$chk['allowed']) {
+            AuditService::log($userId, 'rate_limit_exceeded', 'Password change attempts rate-limited', [
+                'retry_after' => $chk['retry_after'],
+            ]);
+            return ['ok' => false, 'error' => 'Too many incorrect password attempts. Please wait ' . $chk['retry_after'] . ' seconds before trying again.'];
+        }
+
         if ($newPassword !== $confirmPassword) {
             return ['ok' => false, 'error' => 'New password and confirmation do not match.'];
         }
@@ -95,17 +135,30 @@ class AuthService
             return ['ok' => false, 'error' => 'Your new password must be different from your temporary or current password.'];
         }
 
-        $stmt = db()->prepare('SELECT password_hash FROM users WHERE id = ? LIMIT 1');
+        $stmt = db()->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
         $stmt->execute([$userId]);
         $row = $stmt->fetch();
 
         if (!$row || !password_verify($currentPassword, $row['password_hash'])) {
+            $hit = $limiter->hit('password_change', $pwRateKey, 5, 600, 300);
+            if (!$hit['allowed']) {
+                AuditService::log($userId, 'rate_limit_exceeded', 'Password change locked after repeated invalid current password attempts');
+            }
             return ['ok' => false, 'error' => 'The current password you entered is incorrect.'];
         }
+
+        $limiter->clear('password_change', $pwRateKey);
 
         $hash = password_hash($newPassword, PASSWORD_DEFAULT);
         $upd = db()->prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?');
         $upd->execute([$hash, $userId]);
+
+        $row['password_hash'] = $hash;
+        $row['must_change_password'] = 0;
+        $jwtService = new JwtService();
+        $token = $jwtService->issueToken($row);
+        $_SESSION['jwt_token'] = $token;
+        $jwtService->setAuthCookie($token);
 
         return ['ok' => true, 'error' => null];
     }
@@ -221,8 +274,8 @@ class AuthService
         $upd = db()->prepare('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?');
         $upd->execute([password_hash($tempPassword, PASSWORD_DEFAULT), $userId]);
 
-        $actorId = isset($_SESSION['user']['id']) ? (int) $_SESSION['user']['id'] : null;
-        AuditService::log($actorId, 'password_reset', "Reset temporary password for {$user['username']}", [
+        $actorId = isset($_SESSION['user_id']) ? (int) $_SESSION['user_id'] : (current_user()['id'] ?? null);
+        AuditService::log($actorId !== null ? (int) $actorId : null, 'password_reset', "Reset temporary password for {$user['username']}", [
             'user_id' => $userId,
             'username' => $user['username'],
         ]);
@@ -323,6 +376,12 @@ class AuthService
         $_SESSION['user_id'] = (int) $user['id'];
         $_SESSION['user_role'] = $user['role'];
         $_SESSION['last_activity'] = time();
+        $_SESSION['ua_fingerprint'] = hash('sha256', (string) ($_SERVER['HTTP_USER_AGENT'] ?? 'unknown-agent'));
+
+        $jwtService = new JwtService();
+        $token = $jwtService->issueToken($user);
+        $_SESSION['jwt_token'] = $token;
+        $jwtService->setAuthCookie($token);
 
         return ['ok' => true, 'error' => null, 'user' => $user];
     }

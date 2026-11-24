@@ -36,15 +36,6 @@ class AssessmentService
     {
         $pdo = db();
 
-        $inProg = $pdo->prepare(
-            "SELECT id FROM assessment_attempts WHERE student_id = ? AND assessment_id = ? AND status = 'in_progress' ORDER BY id DESC LIMIT 1"
-        );
-        $inProg->execute([$studentId, $assessmentId]);
-        $existingId = $inProg->fetchColumn();
-        if ($existingId) {
-            return (int) $existingId;
-        }
-
         $assStmt = $pdo->prepare('SELECT * FROM assessments WHERE id = ? LIMIT 1');
         $assStmt->execute([$assessmentId]);
         $assessment = $assStmt->fetch();
@@ -70,26 +61,45 @@ class AssessmentService
             ];
         }
 
-        $maxAttStmt = $pdo->prepare(
-            'SELECT COALESCE(MAX(attempt_number), 0) FROM assessment_attempts WHERE student_id = ? AND assessment_id = ?'
-        );
-        $maxAttStmt->execute([$studentId, $assessmentId]);
-        $nextNum = (int) $maxAttStmt->fetchColumn() + 1;
+        $pdo->beginTransaction();
+        try {
+            $inProg = $pdo->prepare(
+                "SELECT id FROM assessment_attempts WHERE student_id = ? AND assessment_id = ? AND status = 'in_progress' ORDER BY id DESC LIMIT 1 FOR UPDATE"
+            );
+            $inProg->execute([$studentId, $assessmentId]);
+            $existingId = $inProg->fetchColumn();
+            if ($existingId) {
+                $pdo->commit();
+                return (int) $existingId;
+            }
 
-        $ins = $pdo->prepare(
-            "INSERT INTO assessment_attempts
-             (assessment_id, student_id, attempt_number, status, presented_questions_json, total_questions)
-             VALUES (?, ?, ?, 'in_progress', ?, ?)"
-        );
-        $ins->execute([
-            $assessmentId,
-            $studentId,
-            $nextNum,
-            json_encode($presented, JSON_UNESCAPED_UNICODE),
-            count($presented),
-        ]);
+            $maxAttStmt = $pdo->prepare(
+                'SELECT COALESCE(MAX(attempt_number), 0) FROM assessment_attempts WHERE student_id = ? AND assessment_id = ? FOR UPDATE'
+            );
+            $maxAttStmt->execute([$studentId, $assessmentId]);
+            $nextNum = (int) $maxAttStmt->fetchColumn() + 1;
 
-        return (int) $pdo->lastInsertId();
+            $ins = $pdo->prepare(
+                "INSERT INTO assessment_attempts
+                 (assessment_id, student_id, attempt_number, status, presented_questions_json, total_questions)
+                 VALUES (?, ?, ?, 'in_progress', ?, ?)"
+            );
+            $ins->execute([
+                $assessmentId,
+                $studentId,
+                $nextNum,
+                json_encode($presented, JSON_UNESCAPED_UNICODE),
+                count($presented),
+            ]);
+            $attemptId = (int) $pdo->lastInsertId();
+            $pdo->commit();
+            return $attemptId;
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
     }
 
     /**
@@ -231,6 +241,7 @@ class AssessmentService
             $upd->execute([$correctCount, $total, $scorePercent, $passed, $attemptId]);
 
             $pdo->commit();
+            ProgressService::clearCache($studentId);
             return ['ok' => true, 'score_percent' => $scorePercent, 'passed' => (bool) $passed];
         } catch (Throwable $e) {
             $pdo->rollBack();

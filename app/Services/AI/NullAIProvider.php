@@ -21,6 +21,27 @@ class NullAIProvider implements AIProviderInterface
 
     public function generateEducationalFeedback(string $prompt, array $options = []): array
     {
+        $cleanPrompt = trim($prompt);
+        $maxChars = (int) app_config('ai', 'max_prompt_chars', 4000);
+        if ($cleanPrompt === '') {
+            return [
+                'ok' => false,
+                'provider' => 'none',
+                'mode' => 'curated_offline',
+                'content' => '',
+                'message' => 'Prompt input cannot be empty.',
+            ];
+        }
+        if (mb_strlen($cleanPrompt) > $maxChars) {
+            return [
+                'ok' => false,
+                'provider' => 'none',
+                'mode' => 'curated_offline',
+                'content' => '',
+                'message' => 'Prompt exceeds maximum allowed length of ' . $maxChars . ' characters.',
+            ];
+        }
+
         return [
             'ok' => false,
             'provider' => 'none',

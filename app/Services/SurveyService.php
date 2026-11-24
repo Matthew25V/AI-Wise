@@ -278,6 +278,7 @@ class SurveyService
              LEFT JOIN sections s ON s.id = se.section_id
              LEFT JOIN grade_levels gl ON gl.id = s.grade_level_id
              WHERE u.role = 'student' $scopeSql
+             GROUP BY ss.id
              ORDER BY ss.submitted_at DESC"
         );
         $surveyStmt->execute($params);

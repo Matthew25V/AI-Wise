@@ -44,18 +44,6 @@ class DemoDataService
             $reviewerId = $adminId;
         }
 
-        // Ensure existing active teachers without assigned sections get assigned to the first 2 active sections for rich Teacher Dashboard demos
-        $teachers = $pdo->query("SELECT id FROM users WHERE role = 'teacher' AND status = 'active'")->fetchAll(\PDO::FETCH_COLUMN);
-        foreach ($teachers as $tid) {
-            $hasAssign = (int) $pdo->query('SELECT COUNT(*) FROM teacher_assignments WHERE teacher_id = ' . (int) $tid)->fetchColumn();
-            if ($hasAssign === 0) {
-                $tIns = $pdo->prepare('INSERT IGNORE INTO teacher_assignments (teacher_id, section_id) VALUES (?, ?)');
-                foreach (array_slice($sectionIds, 0, 2) as $sid) {
-                    $tIns->execute([(int) $tid, $sid]);
-                }
-            }
-        }
-
         $demoProfiles = [
             ['demo_stu_01', 'Angela Reyes', 0, 5, 'approved', 'Daily', '90 and above', 4.6, 4.7, 4.5, 90.0],
             ['demo_stu_02', 'Bryan Villanueva', 0, 4, 'approved', 'Often (3-4x/week)', '85 - 89', 4.3, 4.4, 4.2, 80.0],
@@ -71,8 +59,24 @@ class DemoDataService
 
         $pdo->beginTransaction();
         try {
+            // Ensure existing active teachers without assigned sections get assigned to the first 2 active sections for rich Teacher Dashboard demos
+            $teachers = $pdo->query("SELECT id FROM users WHERE role = 'teacher' AND status = 'active'")->fetchAll(\PDO::FETCH_COLUMN);
+            $chkTeacherAssign = $pdo->prepare('SELECT COUNT(*) FROM teacher_assignments WHERE teacher_id = ?');
+            $tIns = $pdo->prepare('INSERT IGNORE INTO teacher_assignments (teacher_id, section_id) VALUES (?, ?)');
+            foreach ($teachers as $tid) {
+                $chkTeacherAssign->execute([(int) $tid]);
+                if ((int) $chkTeacherAssign->fetchColumn() === 0) {
+                    foreach (array_slice($sectionIds, 0, 2) as $sid) {
+                        $tIns->execute([(int) $tid, $sid]);
+                    }
+                }
+            }
+
             $createdCount = 0;
             $demoPwHash = password_hash('DemoPass123!', PASSWORD_DEFAULT);
+            $activeEnrStmt = $pdo->prepare("SELECT section_id FROM student_enrollments WHERE student_id = ? AND status = 'active' LIMIT 1");
+            $subLookupStmt = $pdo->prepare('SELECT id FROM activity_submissions WHERE activity_id = ? AND student_id = ? ORDER BY id DESC LIMIT 1');
+            $revCountStmt = $pdo->prepare('SELECT COUNT(*) FROM activity_reviews WHERE submission_id = ?');
 
             foreach ($demoProfiles as $idx => $p) {
                 [$uname, $fname, $secOffset, $completedMods, $stageFlag, $freq, $avgRange, $beh, $cog, $emo, $litPost] = $p;
@@ -92,8 +96,12 @@ class DemoDataService
                     $createdCount++;
                 }
 
-                $pdo->prepare("UPDATE student_enrollments SET status = 'transferred' WHERE student_id = ? AND status = 'active'")->execute([$uid]);
-                $pdo->prepare("INSERT INTO student_enrollments (student_id, section_id, status) VALUES (?, ?, 'active')")->execute([$uid, $targetSecId]);
+                $activeEnrStmt->execute([$uid]);
+                $currentSecId = $activeEnrStmt->fetchColumn();
+                if ($currentSecId === false || (int) $currentSecId !== $targetSecId) {
+                    $pdo->prepare("UPDATE student_enrollments SET status = 'transferred' WHERE student_id = ? AND status = 'active'")->execute([$uid]);
+                    $pdo->prepare("INSERT INTO student_enrollments (student_id, section_id, status) VALUES (?, ?, 'active')")->execute([$uid, $targetSecId]);
+                }
 
                 // Pre-Survey for all 10 demo students
                 $preTools = json_encode(['ChatGPT', 'Google Gemini'], JSON_UNESCAPED_UNICODE);
@@ -131,8 +139,13 @@ class DemoDataService
                                 "INSERT IGNORE INTO activity_submissions (activity_id, student_id, version_number, status, interactive_responses_json, written_explanation, reflection_response, submitted_at)
                                  VALUES (?, ?, 1, 'approved', '{}', 'Verified sample explanation covering module concepts.', 'Reflected on responsible and independent AI use.', NOW())"
                             )->execute([$actId, $uid]);
-                            $subId = (int) $pdo->query("SELECT id FROM activity_submissions WHERE activity_id = $actId AND student_id = $uid ORDER BY id DESC LIMIT 1")->fetchColumn();
-                            $hasRev = (int) $pdo->query("SELECT COUNT(*) FROM activity_reviews WHERE submission_id = $subId")->fetchColumn();
+                            $subLookupStmt->execute([$actId, $uid]);
+                            $subId = (int) $subLookupStmt->fetchColumn();
+                            $hasRev = 0;
+                            if ($subId > 0) {
+                                $revCountStmt->execute([$subId]);
+                                $hasRev = (int) $revCountStmt->fetchColumn();
+                            }
                             if ($subId > 0 && $hasRev === 0) {
                                 $pdo->prepare("INSERT INTO activity_reviews (submission_id, reviewer_id, decision, rubric_json, feedback) VALUES (?, ?, 'approved', ?, 'Well-verified response and clear personal reflection.')")
                                     ->execute([$subId, $reviewerId, json_encode(['accuracy' => true, 'verification' => true, 'reflection' => true, 'ethics' => true])]);
@@ -158,8 +171,13 @@ class DemoDataService
                                  VALUES (?, ?, 1, ?, '{}', 'Student sample draft explanation for defense demonstration.', 'Initial reflection on evaluating AI responses.', NOW())"
                             )->execute([$actId, $uid, $stageFlag]);
                             if ($stageFlag === 'revision_requested') {
-                                $subId = (int) $pdo->query("SELECT id FROM activity_submissions WHERE activity_id = $actId AND student_id = $uid ORDER BY id DESC LIMIT 1")->fetchColumn();
-                                $hasRev = (int) $pdo->query("SELECT COUNT(*) FROM activity_reviews WHERE submission_id = $subId")->fetchColumn();
+                                $subLookupStmt->execute([$actId, $uid]);
+                                $subId = (int) $subLookupStmt->fetchColumn();
+                                $hasRev = 0;
+                                if ($subId > 0) {
+                                    $revCountStmt->execute([$subId]);
+                                    $hasRev = (int) $revCountStmt->fetchColumn();
+                                }
                                 if ($subId > 0 && $hasRev === 0) {
                                     $pdo->prepare("INSERT INTO activity_reviews (submission_id, reviewer_id, decision, feedback) VALUES (?, ?, 'revision_requested', 'Please specify which authoritative documentation you checked to verify the claims.')")
                                         ->execute([$subId, $reviewerId]);
@@ -179,6 +197,7 @@ class DemoDataService
             }
 
             $pdo->commit();
+            ProgressService::clearCache();
             AuditService::log($adminId, 'demo_data_populated', 'Populated sample CMDI Bay 2 defense dataset (10 demo students)');
             return ['ok' => true, 'created' => $createdCount, 'total_demo' => count($demoProfiles)];
         } catch (Throwable $e) {
@@ -197,6 +216,7 @@ class DemoDataService
             $pdo->prepare('DELETE FROM users WHERE id = ?')->execute([(int) $uid]);
             $count++;
         }
+        ProgressService::clearCache();
         AuditService::log($adminId, 'demo_data_reset', "Removed $count sample demo student account(s)");
         return $count;
     }

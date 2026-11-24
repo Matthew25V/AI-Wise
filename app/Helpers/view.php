@@ -52,12 +52,14 @@ if (!function_exists('abort_error')) {
             403 => 'Access denied. You do not have permission to view or perform this action.',
             404 => 'The page or record you requested could not be found.',
             405 => 'This request method is not allowed for the requested endpoint.',
+            429 => 'Too many requests detected. Please wait before trying again.',
             500 => 'An unexpected internal error occurred. Please try again later.',
         ];
         $title = match ($code) {
             403 => '403 Forbidden',
             404 => '404 Not Found',
             405 => '405 Method Not Allowed',
+            429 => '429 Too Many Requests',
             default => $code . ' Error',
         };
         $msg = $message !== '' ? $message : ($defaultMessages[$code] ?? 'An error occurred.');

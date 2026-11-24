@@ -193,9 +193,13 @@ class AuthController
             redirect('profile');
         }
 
-        $upd = db()->prepare('UPDATE users SET email = ? WHERE id = ?');
-        $upd->execute([$email !== '' ? $email : null, (int) $user['id']]);
-        flash('success', 'Profile information updated.');
+        try {
+            $upd = db()->prepare('UPDATE users SET email = ? WHERE id = ?');
+            $upd->execute([$email !== '' ? $email : null, (int) $user['id']]);
+            flash('success', 'Profile information updated.');
+        } catch (\Throwable $e) {
+            flash('danger', 'Could not update email address.');
+        }
         redirect('profile');
     }
 }

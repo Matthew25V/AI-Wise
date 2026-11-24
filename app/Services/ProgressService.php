@@ -19,10 +19,31 @@ namespace App\Services;
  */
 class ProgressService
 {
-    public function getStudentCurriculumState(int $studentId): array
-    {
-        $pdo = db();
+    private static ?array $curriculumMetaCache = null;
 
+    /** @var array<int, array<string, mixed>> */
+    private static array $studentStateCache = [];
+
+    public static function clearCache(?int $studentId = null): void
+    {
+        if ($studentId === null) {
+            self::$curriculumMetaCache = null;
+            self::$studentStateCache = [];
+            return;
+        }
+        unset(self::$studentStateCache[$studentId]);
+    }
+
+    /**
+     * Load static curriculum metadata once per request to avoid repeated table scans.
+     */
+    private function getCurriculumMetadata(): array
+    {
+        if (self::$curriculumMetaCache !== null) {
+            return self::$curriculumMetaCache;
+        }
+
+        $pdo = db();
         $modules = $pdo->query(
             'SELECT * FROM modules WHERE is_published = 1 ORDER BY module_number ASC'
         )->fetchAll();
@@ -35,17 +56,45 @@ class ProgressService
             $lessonsByModule[(int) $l['module_id']][] = $l;
         }
 
+        $activitiesRows = $pdo->query('SELECT * FROM activities')->fetchAll();
+        $activityByModule = [];
+        foreach ($activitiesRows as $a) {
+            $activityByModule[(int) $a['module_id']] = $a;
+        }
+
+        $assessmentsRows = $pdo->query('SELECT * FROM assessments')->fetchAll();
+        $assessmentByModule = [];
+        foreach ($assessmentsRows as $as) {
+            $assessmentByModule[(int) $as['module_id']] = $as;
+        }
+
+        self::$curriculumMetaCache = [
+            'modules' => $modules,
+            'lessonsByModule' => $lessonsByModule,
+            'activityByModule' => $activityByModule,
+            'assessmentByModule' => $assessmentByModule,
+        ];
+        return self::$curriculumMetaCache;
+    }
+
+    public function getStudentCurriculumState(int $studentId): array
+    {
+        if (isset(self::$studentStateCache[$studentId])) {
+            return self::$studentStateCache[$studentId];
+        }
+
+        $pdo = db();
+        $meta = $this->getCurriculumMetadata();
+        $modules = $meta['modules'];
+        $lessonsByModule = $meta['lessonsByModule'];
+        $activityByModule = $meta['activityByModule'];
+        $assessmentByModule = $meta['assessmentByModule'];
+
         $progStmt = $pdo->prepare('SELECT lesson_id, status, completed_at FROM lesson_progress WHERE student_id = ?');
         $progStmt->execute([$studentId]);
         $lessonProgressMap = [];
         foreach ($progStmt->fetchAll() as $lp) {
             $lessonProgressMap[(int) $lp['lesson_id']] = $lp;
-        }
-
-        $activitiesRows = $pdo->query('SELECT * FROM activities')->fetchAll();
-        $activityByModule = [];
-        foreach ($activitiesRows as $a) {
-            $activityByModule[(int) $a['module_id']] = $a;
         }
 
         $subStmt = $pdo->prepare(
@@ -63,12 +112,6 @@ class ProgressService
         $latestSubByActivity = [];
         foreach ($subStmt->fetchAll() as $sub) {
             $latestSubByActivity[(int) $sub['activity_id']] = $sub;
-        }
-
-        $assessmentsRows = $pdo->query('SELECT * FROM assessments')->fetchAll();
-        $assessmentByModule = [];
-        foreach ($assessmentsRows as $as) {
-            $assessmentByModule[(int) $as['module_id']] = $as;
         }
 
         $attStmt = $pdo->prepare(
@@ -143,10 +186,8 @@ class ProgressService
             $latestSub = $activity ? ($latestSubByActivity[(int) $activity['id']] ?? null) : null;
             $activityStatus = $latestSub ? (string) $latestSub['status'] : 'not_started';
             $activityApproved = $activityStatus === 'approved';
-            if ($activity !== null) {
-                if ($activityApproved) {
-                    $completedMilestones++;
-                }
+            if ($activity !== null && $activityApproved) {
+                $completedMilestones++;
             }
 
             $assessment = $assessmentByModule[$modId] ?? null;
@@ -215,7 +256,7 @@ class ProgressService
 
         $overallPercent = $totalMilestones > 0 ? round(($completedMilestones / $totalMilestones) * 100, 1) : 0.0;
 
-        return [
+        self::$studentStateCache[$studentId] = [
             'modules' => $stateModules,
             'current_module' => $currentModule,
             'total_modules' => count($stateModules),
@@ -226,6 +267,8 @@ class ProgressService
             'completed_milestones' => $completedMilestones,
             'overall_percent' => $overallPercent,
         ];
+
+        return self::$studentStateCache[$studentId];
     }
 
     public function getModuleStateForStudent(int $studentId, int $moduleId): ?array
@@ -273,6 +316,7 @@ class ProgressService
              ON DUPLICATE KEY UPDATE status = 'completed', completed_at = COALESCE(completed_at, NOW())"
         );
         $stmt->execute([$studentId, $lessonId]);
+        self::clearCache($studentId);
         return true;
     }
 

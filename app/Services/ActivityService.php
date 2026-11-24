@@ -151,10 +151,24 @@ class ActivityService
         $pdo->beginTransaction();
 
         try {
-            if ($latest && $latest['status'] === 'draft') {
+            $lockStmt = $pdo->prepare(
+                'SELECT * FROM activity_submissions WHERE activity_id = ? AND student_id = ? ORDER BY version_number DESC LIMIT 1 FOR UPDATE'
+            );
+            $lockStmt->execute([$activityId, $studentId]);
+            $lockedLatest = $lockStmt->fetch();
+            if ($lockedLatest && in_array($lockedLatest['status'], ['submitted', 'under_review', 'approved'], true)) {
+                $pdo->rollBack();
+                $rootDir = $this->storage->getSubmissionsRoot();
+                foreach ($newlyStored as $sf) {
+                    @unlink($rootDir . DIRECTORY_SEPARATOR . $sf['stored_name']);
+                }
+                return ['ok' => false, 'error' => 'Your current submission is already ' . str_replace('_', ' ', $lockedLatest['status']) . ' and cannot be modified unless a revision is requested.'];
+            }
+
+            if ($lockedLatest && $lockedLatest['status'] === 'draft') {
                 // Update existing draft in place
-                $submissionId = (int) $latest['id'];
-                $versionNumber = (int) $latest['version_number'];
+                $submissionId = (int) $lockedLatest['id'];
+                $versionNumber = (int) $lockedLatest['version_number'];
 
                 $upd = $pdo->prepare(
                     "UPDATE activity_submissions
@@ -183,7 +197,7 @@ class ActivityService
                 }
             } else {
                 // First submission/draft OR creating next version after revision_requested
-                $versionNumber = $latest ? ((int) $latest['version_number'] + 1) : 1;
+                $versionNumber = $lockedLatest ? ((int) $lockedLatest['version_number'] + 1) : 1;
                 $ins = $pdo->prepare(
                     "INSERT INTO activity_submissions
                      (activity_id, student_id, version_number, status, interactive_responses_json, written_explanation, reflection_response, submitted_at)
@@ -201,7 +215,7 @@ class ActivityService
                 $submissionId = (int) $pdo->lastInsertId();
 
                 // Carry over kept files as independent stored copies for version integrity
-                if ($latest && $keptFiles !== []) {
+                if ($lockedLatest && $keptFiles !== []) {
                     $fIns = $pdo->prepare(
                         'INSERT INTO submission_files (submission_id, original_name, stored_name, mime_type, file_extension, file_size)
                          VALUES (?, ?, ?, ?, ?, ?)'
@@ -240,6 +254,7 @@ class ActivityService
             }
 
             $pdo->commit();
+            ProgressService::clearCache($studentId);
             return ['ok' => true, 'status' => $newStatus, 'version_number' => $versionNumber];
         } catch (Throwable $e) {
             $pdo->rollBack();
@@ -436,6 +451,7 @@ class ActivityService
             $ins->execute([$submissionId, (int) $reviewer['id'], $decision, $rubricJson, $feedback]);
 
             $pdo->commit();
+            ProgressService::clearCache((int) $detail['submission']['student_id']);
             AuditService::log(
                 (int) $reviewer['id'],
                 'activity_reviewed',

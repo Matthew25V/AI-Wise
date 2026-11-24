@@ -12,9 +12,48 @@ if (!function_exists('e')) {
     }
 }
 
+if (!function_exists('send_security_headers')) {
+    /**
+     * Send defense-in-depth HTTP security headers (CSP, Clickjacking, MIME sniffing, Referrer & Permissions policy).
+     */
+    function send_security_headers(): void
+    {
+        if (PHP_SAPI === 'cli' || headers_sent()) {
+            return;
+        }
+        header('X-Frame-Options: SAMEORIGIN');
+        header('X-Content-Type-Options: nosniff');
+        header('Referrer-Policy: strict-origin-when-cross-origin');
+        header('Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()');
+        header('Cross-Origin-Opener-Policy: same-origin');
+        header('X-Permitted-Cross-Domain-Policies: none');
+        header("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'");
+    }
+}
+
+if (!function_exists('destroy_authenticated_session')) {
+    /**
+     * Clear the JWT auth cookie, expire the session cookie, and restart a clean anonymous session.
+     */
+    function destroy_authenticated_session(): void
+    {
+        (new \App\Services\JwtService())->clearAuthCookie();
+        $_SESSION = [];
+        if (ini_get('session.use_cookies')) {
+            $params = session_get_cookie_params();
+            setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
+        }
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_destroy();
+            session_start();
+            session_regenerate_id(true);
+        }
+    }
+}
+
 if (!function_exists('start_secure_session')) {
     /**
-     * Configure and start the PHP session with strict cookie and idle timeout controls.
+     * Configure and start the PHP session with strict cookie, idle timeout, and hijack fingerprint controls.
      */
     function start_secure_session(): void
     {
@@ -37,18 +76,23 @@ if (!function_exists('start_secure_session')) {
             session_start();
         }
 
+        $uaHash = hash('sha256', (string) ($_SERVER['HTTP_USER_AGENT'] ?? 'unknown-agent'));
+        if (isset($_SESSION['user_id'])) {
+            if (!isset($_SESSION['ua_fingerprint'])) {
+                $_SESSION['ua_fingerprint'] = $uaHash;
+            } elseif (!hash_equals((string) $_SESSION['ua_fingerprint'], $uaHash)) {
+                \App\Services\AuditService::log((int) $_SESSION['user_id'], 'session_hijack_blocked', 'Session invalidated due to User-Agent fingerprint mismatch');
+                destroy_authenticated_session();
+                flash('warning', 'Your session security fingerprint changed. Please log in again.');
+                return;
+            }
+        }
+
         $timeoutSeconds = (int) app_config('app', 'session_lifetime_minutes', 60) * 60;
         if (isset($_SESSION['user_id'], $_SESSION['last_activity'])) {
             if ((time() - (int) $_SESSION['last_activity']) > $timeoutSeconds) {
                 $wasLoggedIn = true;
-                $_SESSION = [];
-                if (ini_get('session.use_cookies')) {
-                    $params = session_get_cookie_params();
-                    setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
-                }
-                session_destroy();
-                session_start();
-                session_regenerate_id(true);
+                destroy_authenticated_session();
                 if ($wasLoggedIn) {
                     flash('warning', 'Your session expired due to inactivity. Please log in again.');
                 }
@@ -84,10 +128,18 @@ if (!function_exists('csrf_field')) {
 
 if (!function_exists('verify_csrf')) {
     /**
-     * Validate the submitted CSRF token on state-changing POST requests.
+     * Validate same-origin policy and the submitted CSRF token on state-changing POST requests.
      */
     function verify_csrf(): void
     {
+        if (!empty($_SERVER['HTTP_ORIGIN']) && !empty($_SERVER['HTTP_HOST'])) {
+            $originHost = strtolower((string) parse_url((string) $_SERVER['HTTP_ORIGIN'], PHP_URL_HOST));
+            $currentHost = strtolower((string) preg_replace('/:\d+$/', '', (string) $_SERVER['HTTP_HOST']));
+            if ($originHost !== '' && $currentHost !== '' && $originHost !== $currentHost) {
+                abort_error(403, 'Cross-origin POST request blocked by Origin security policy.');
+            }
+        }
+
         $submitted = $_POST['_csrf_token'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '';
         $sessionToken = $_SESSION['_csrf_token'] ?? '';
         if (!is_string($submitted) || $submitted === '' || $sessionToken === '' || !hash_equals($sessionToken, $submitted)) {
@@ -204,18 +256,44 @@ if (!function_exists('validate_password_strength')) {
 
 if (!function_exists('current_user')) {
     /**
-     * Load the authenticated user record from the database for the current request.
+     * Load the authenticated user record from session or verified JWT token.
      */
     function current_user(): ?array
     {
         static $resolved = false;
         static $cachedUser = null;
+        static $cachedJwtJti = null;
 
-        if (empty($_SESSION['user_id'])) {
+        $targetUserId = isset($_SESSION['user_id']) ? (int) $_SESSION['user_id'] : 0;
+        $jwtService = new \App\Services\JwtService();
+        $rawToken = $jwtService->extractRequestToken();
+        $jwtClaims = null;
+
+        if ($rawToken !== null && $rawToken !== '') {
+            $jwtClaims = $jwtService->verifyToken($rawToken);
+            if ($jwtClaims === null) {
+                \App\Services\AuditService::log($targetUserId > 0 ? $targetUserId : null, 'jwt_invalid', 'Rejected invalid or expired JWT token');
+                $jwtService->clearAuthCookie();
+                unset($_SESSION['user_id'], $_SESSION['jwt_token']);
+                return null;
+            }
+            $jwtSub = (int) $jwtClaims['sub'];
+            if ($targetUserId <= 0) {
+                $targetUserId = $jwtSub;
+            } elseif ($jwtSub !== $targetUserId) {
+                \App\Services\AuditService::log($targetUserId, 'jwt_mismatch', 'Session user_id did not match JWT subject claim');
+                $jwtService->clearAuthCookie();
+                unset($_SESSION['user_id'], $_SESSION['jwt_token']);
+                return null;
+            }
+        }
+
+        if ($targetUserId <= 0) {
             return null;
         }
 
-        if ($resolved && $cachedUser !== null && (int) $cachedUser['id'] === (int) $_SESSION['user_id']) {
+        $incomingJti = is_array($jwtClaims) ? (string) ($jwtClaims['jti'] ?? '') : null;
+        if ($resolved && $cachedUser !== null && (int) $cachedUser['id'] === $targetUserId && $cachedJwtJti === $incomingJti) {
             return $cachedUser;
         }
 
@@ -229,16 +307,30 @@ if (!function_exists('current_user')) {
              WHERE u.id = ?
              LIMIT 1"
         );
-        $stmt->execute([(int) $_SESSION['user_id']]);
+        $stmt->execute([$targetUserId]);
         $user = $stmt->fetch();
 
         $resolved = true;
         if (!$user || $user['status'] !== 'active') {
             $cachedUser = null;
+            $cachedJwtJti = null;
             return null;
         }
 
+        if (is_array($jwtClaims) && isset($jwtClaims['pwh'])) {
+            $expectedFp = \App\Services\JwtService::passwordHashFingerprint((string) $user['password_hash']);
+            if (!hash_equals((string) $jwtClaims['pwh'], $expectedFp)) {
+                \App\Services\AuditService::log((int) $user['id'], 'jwt_invalid', 'JWT invalidated after password change or reset');
+                $jwtService->clearAuthCookie();
+                unset($_SESSION['user_id'], $_SESSION['jwt_token']);
+                $cachedUser = null;
+                $cachedJwtJti = null;
+                return null;
+            }
+        }
+
         $cachedUser = $user;
+        $cachedJwtJti = $incomingJti;
         return $cachedUser;
     }
 }
