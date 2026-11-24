@@ -1,0 +1,15 @@
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Block direct web access to internal directories
+    RewriteRule ^(app|config|database|resources|routes|storage|tests|vendor)(/|$) - [F,L,NC]
+
+    # Redirect root requests to public/
+    RewriteRule ^$ public/ [R=302,L]
+</IfModule>
+
+<FilesMatch "^(\.env|\.env\.example|\.gitignore|composer\.(json|lock)|README\.md)$">
+    Require all denied
+</FilesMatch>
